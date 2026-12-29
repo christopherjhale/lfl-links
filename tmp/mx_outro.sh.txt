@@ -1,0 +1,40 @@
+#!/bin/bash
+# LFL default outro join (norm set 2026-10-05): the last 0.7 s of footage dissolves into the v1 outro card,
+# the card holds 2.5 s, and the source audio fades out across the dissolve. Final duration = source + 2.5 s.
+# usage: lfl_dissolve_outro.sh <src.mp4> <final.mp4> [watermark_layer.png]
+# env: CRF (default 17), XF (default 0.7), HOLD (default 2.5)
+export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH
+SRC="$1"; OUT="$2"; WM="$3"
+XF=${XF:-0.7}; HOLD=${HOLD:-2.5}; CRF=${CRF:-17}
+CARDDIR="/Users/christopherhale/Desktop/Claude Workspace/Letters from Leo/Graphics & Video/LFL Videos"
+p() { ffprobe -v error -select_streams "$1" -show_entries "stream=$2" -of csv=p=0 "$SRC" | head -1; }
+W=$(p v:0 width); H=$(p v:0 height); FPS=$(p v:0 r_frame_rate); SD=$(p v:0 duration); CS=$(p v:0 color_space); SR=$(p a:0 sample_rate)
+if [ "$W" -ge "$H" ]; then CARD="$CARDDIR/lfl_card.png"; else CARD="$CARDDIR/lfl_card_vert.png"; fi
+OFF=$(awk -v s=$SD -v x=$XF 'BEGIN{printf "%.6f", s-x}')
+TOT=$(awk -v s=$SD -v h=$HOLD 'BEGIN{printf "%.6f", s+h}')
+CL=$(awk -v h=$HOLD -v x=$XF 'BEGIN{printf "%.6f", h+x}')
+# lfl_subs.py output is untagged BT.601; HD players read untagged video as BT.709 and shift the reds. Convert it here.
+if [ "$CS" = "bt709" ]; then PRE="null"; else PRE="scale=in_color_matrix=bt601:out_color_matrix=bt709"; fi
+NORM="fps=$FPS,format=yuv420p,setsar=1,settb=AVTB,setpts=PTS-STARTPTS"
+CARDF="scale=$W:$H:force_original_aspect_ratio=decrease:out_color_matrix=bt709,pad=$W:$H:(ow-iw)/2:(oh-ih)/2:color=0x1B3A5C,$NORM"
+if [ -n "$SR" ]; then AIN=""; ASRC="[0:a]"; else SR=48000; AIN="-f lavfi -t $SD -i anullsrc=channel_layout=stereo:sample_rate=48000"; fi
+echo "SOURCE ${W}x${H} fps=$FPS dur=$SD colorspace=${CS:-untagged} offset=$OFF total=$TOT watermark=${WM:-none}"
+if [ -n "$WM" ]; then
+  [ -z "$ASRC" ] && ASRC="[3:a]"
+  ffmpeg -y -v error -i "$SRC" -loop 1 -t $SD -i "$WM" -loop 1 -t $CL -i "$CARD" $AIN -filter_complex "[1:v]format=rgba,colorchannelmixer=aa=0.9[wm];[0:v]$PRE[m0];[m0][wm]overlay=0:0:format=auto,$NORM[main];[2:v]$CARDF[card];[main][card]xfade=transition=fade:duration=$XF:offset=$OFF[v];${ASRC}afade=t=out:st=$OFF:d=$XF,apad=whole_dur=$TOT[a]" -map "[v]" -map "[a]" -t $TOT -c:v libx264 -preset slow -crf $CRF -pix_fmt yuv420p -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv -c:a aac -ar $SR -ac 2 -b:a 192k -movflags +faststart "$OUT"
+else
+  [ -z "$ASRC" ] && ASRC="[2:a]"
+  ffmpeg -y -v error -i "$SRC" -loop 1 -t $CL -i "$CARD" $AIN -filter_complex "[0:v]$PRE,$NORM[main];[1:v]$CARDF[card];[main][card]xfade=transition=fade:duration=$XF:offset=$OFF[v];${ASRC}afade=t=out:st=$OFF:d=$XF,apad=whole_dur=$TOT[a]" -map "[v]" -map "[a]" -t $TOT -c:v libx264 -preset slow -crf $CRF -pix_fmt yuv420p -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv -c:a aac -ar $SR -ac 2 -b:a 192k -movflags +faststart "$OUT"
+fi
+# Guards: duration = source + HOLD, audio reaches the end, mid-dissolve and card frames decode.
+D=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$OUT")
+AD=$(ffprobe -v error -select_streams a:0 -show_entries stream=duration -of csv=p=0 "$OUT" | head -1)
+T=$(mktemp -d)
+ffmpeg -y -v error -ss $(awk -v s=$SD -v x=$XF 'BEGIN{print s-x/2}') -i "$OUT" -frames:v 1 "$T/mid.png"
+ffmpeg -y -v error -ss $(awk -v s=$SD 'BEGIN{print s+1.0}') -i "$OUT" -frames:v 1 "$T/card.png"
+OK=1
+awk -v d=$D -v t=$TOT 'BEGIN{exit !((d-t)<0.15 && (t-d)<0.15)}' || OK=0
+awk -v d=$D -v a=$AD 'BEGIN{exit !((d-a)<0.15)}' || OK=0
+[ -s "$T/mid.png" ] && [ -s "$T/card.png" ] || OK=0
+if [ $OK = 1 ]; then echo "DONE (dissolve): $OUT | ${W}x${H} | v=${D}s a=${AD}s"; else echo "GUARD FAILED: v=$D a=$AD expected=$TOT"; fi
+rm -rf "$T"
